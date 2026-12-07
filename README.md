@@ -13,7 +13,7 @@
 | Name | GitHub Handle | Contribution |
 | :--- | :--- | :--- |
 | David Evers | @davidevers | Data exploration, visualization, overall project coordination |
-| Aaron Li | @aazurezt | Data preprocessing, feature engineering, data validation |
+| Aaron Li | @aazurez | Front-End, Backend |
 | Ruth Assefa | @RuthA120 | Model selection, hyperparameter tuning, model training |
 | Sangam Subedi | TBD | Model evaluation, performance analysis, results interpretation |
 | Abeih Hamani | TBD | Caching implementation, token optimization |
