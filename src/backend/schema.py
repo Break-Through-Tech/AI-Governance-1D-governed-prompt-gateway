@@ -54,6 +54,28 @@ class BatchModerateResponse(BaseModel):
     results: list[Decision]
 
 
+class CachedDecisionRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=20_000)
+    namespace: str = Field("default", min_length=1, max_length=100,
+                           description="Separates caches by model or application context")
+    threshold: float | None = Field(None, ge=0, le=1,
+                                    description="Override the LoRA P(unsafe) threshold")
+    similarity_threshold: float | None = Field(None, ge=0, le=1,
+                                               description="Override the cache cosine similarity threshold")
+    policy: Policy | None = Field(None, description="Override the safety policy")
+
+
+class CachedDecisionResult(BaseModel):
+    decision: Decision
+    cache_status: Literal["hit", "miss"]
+    cache_hit: bool
+    similarity: float | None = None
+    similarity_threshold: float
+    cached_at: str | None = None
+    cache_stored: bool = False
+    cache_message: str | None = None
+
+
 class ModelStatus(BaseModel):
     enabled: bool
     loaded: bool

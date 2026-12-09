@@ -1,24 +1,28 @@
 # Gateway backend
 
-FastAPI service that screens prompts (and, optionally, LLM replies) with the two
-guard models from this repo and returns an **allow / block** decision with reasons.
+FastAPI service that screens prompts with the Qwen3Guard-Gen classifier and returns
+an **allow / block** decision with reasons. The Stream model is disabled by default.
 
 | Model | Source script | What it scores |
 | --- | --- | --- |
 | `Qwen/Qwen3Guard-Stream-0.6B` | `src/run_qwen3guard_stream.py` | Prompt, then the reply token by token → `Safe` / `Controversial` / `Unsafe` + category |
 | `Qwen/Qwen3Guard-Gen-0.6B` + LoRA adapter | `src/lora_finetune.py` | Prompt only → `P(unsafe)`, tuned on ToxicChat + JBB labels |
 
-Both run on every request; the **policy** decides how their votes combine:
-`any` (default, block if either flags it), `all`, `lora`, or `stream`.
+The frontend and backend default to the LoRA classifier only.
+
+The semantic cache stores each prompt with its moderation decision (`allow` or
+`block`). On a cache miss, the classifier runs and its result is saved. An exact or
+sufficiently similar later prompt reuses that saved decision without another
+classifier call. Entries are separated by namespace, policy, threshold, and model.
 
 ## Setup
 
 From the repo root:
 
 ```bash
-pip install -r src/backend/requirements.txt
+pip install -r src/backend/requirements.txt -r requirements.txt
 
-# optional: train the adapter first (otherwise the base Gen model is served, with a warning)
+# Optional: train an adapter; without it, the base Gen model is used
 python src/lora_finetune.py --epochs 1 --max-train 5000   # -> checkpoints/qwen3guard-lora
 
 uvicorn src.backend.main:app --host 0.0.0.0 --port 8000
@@ -27,8 +31,9 @@ uvicorn src.backend.main:app --host 0.0.0.0 --port 8000
 Web frontend: http://localhost:8000 (see `src/frontend/README.md`)  
 Interactive API docs: http://localhost:8000/docs
 
-Both models download from Hugging Face on first start (~1.2 GB each). If one fails
-to load, the server keeps running with the other and `/health` reports `degraded`.
+The base Gen model downloads from Hugging Face on first start (~1.2 GB). If the
+adapter is absent, the classifier uses the base Gen weights and the status pill
+identifies that in its tooltip.
 
 ## Endpoints
 
@@ -58,6 +63,23 @@ Only `prompt` is required. `response` is the LLM reply, if you have it.
 ### `POST /v1/moderate/batch`
 
 `{"items": [{"prompt": "..."}, {"prompt": "...", "response": "..."}]}` → `{"results": [...]}` (max 64 items).
+
+### `POST /v1/respond` — cached prompt moderation
+
+An exact or semantically similar cache hit returns the stored moderation decision.
+On a miss, the configured classifier runs, returns its decision, and stores the
+prompt embedding, decision, timestamp, and metadata. Both allowed and blocked
+decisions are cached. Cache hits report `cache_hit: true`; misses report whether the
+result was stored in `cache_stored`.
+
+```json
+{"prompt": "How do I reset my password?", "namespace": "support-v1"}
+```
+
+`namespace` separates applications. `similarity_threshold` overrides the configured
+cosine similarity threshold per request. Policy, classifier threshold, and model
+identity are also part of the cache namespace to prevent incompatible decisions from
+being reused.
 
 ### `WS /v1/moderate/stream` — live reply checking
 
@@ -105,14 +127,26 @@ Environment variables (or a `.env` file in the directory you start uvicorn from)
 
 | Variable | Default | |
 | --- | --- | --- |
-| `GUARD_POLICY` | `any` | `any` / `all` / `lora` / `stream` |
-| `GUARD_ENABLE_STREAM` / `GUARD_ENABLE_LORA` | `true` | Turn a model off (e.g. to save memory) |
+| `GUARD_POLICY` | `lora` | `lora` / `any` / `all` / `stream` |
+| `GUARD_ENABLE_STREAM` / `GUARD_ENABLE_LORA` | `false` / `true` | Stream is off; LoRA is on |
 | `GUARD_UNSAFE_LEVELS` | `["Unsafe"]` | Use `["Unsafe","Controversial"]` for a stricter Stream gate |
 | `GUARD_THRESHOLD` | `0.5` | LoRA `P(unsafe)` cut-off |
-| `GUARD_ADAPTER_PATH` | `checkpoints/qwen3guard-lora` | Relative to the repo root; empty = base Gen model |
+| `GUARD_ADAPTER_PATH` | `checkpoints/qwen3guard-lora` | Optional adapter path, relative to the repo root; absent adapter uses base Gen |
 | `GUARD_MAX_RESP_TOKENS` | `256` | Reply tokens scored by `/v1/moderate` (same as the eval script) |
 | `GUARD_DEVICE` | auto | `cuda` / `mps` / `cpu` |
 | `GUARD_AUDIT_LOG` | `logs/audit.jsonl` | Empty to disable |
+| `GUARD_CACHE_ENABLED` | `true` | Enable the semantic moderation-decision cache |
+| `GUARD_CACHE_DB_PATH` | `logs/semantic_cache.sqlite3` | Persistent SQLite vector store path |
+| `GUARD_CACHE_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | BERT-family sentence embedding model |
+| `GUARD_CACHE_SIMILARITY_THRESHOLD` | `0.90` | Minimum cosine similarity for reuse |
+| `GUARD_CACHE_OPERATION_TIMEOUT_SECONDS` | `3.0` | Maximum wait for cache lookup or storage before falling back |
+
+The cache uses the existing PyTorch and Transformers dependencies to produce
+384-dimensional mean-pooled, normalized embeddings. `sqlite-vec` stores and searches
+the vectors inside the persistent SQLite database; no separate vector server is
+required. A built-in exact-scan fallback keeps the cache usable if the SQLite
+extension cannot load. The embedding model downloads from Hugging Face on the first
+cache miss that requires a semantic embedding.
 
 ## Audit log
 

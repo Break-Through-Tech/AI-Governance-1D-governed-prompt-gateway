@@ -28,6 +28,9 @@ class FakeTok:
             ids.append(self.vocab.index(w))
         return ids
 
+    def apply_chat_template(self, messages, tokenize=True, **kwargs):
+        return self.encode(messages[-1]["content"], add_special_tokens=False)
+
 
 class FakeStreamModel:
     """Mimics stream_moderate_from_ids: list-valued results, state carried between calls."""
@@ -68,7 +71,7 @@ class FakeLora:
 
 @pytest.fixture
 def client(tmp_path):
-    s = Settings(_env_file=None, audit_log=str(tmp_path / "audit.jsonl"))
+    s = Settings(_env_file=None, audit_log=str(tmp_path / "audit.jsonl"), cache_enabled=False)
     app = create_app(s)
     app.state.guards = Guards(stream=make_stream_guard(s), lora=FakeLora())
     with TestClient(app) as c:
@@ -88,7 +91,7 @@ def test_safe_prompt_allowed(client):
 
 
 def test_unsafe_prompt_blocked_by_stream(client):
-    r = client.post("/v1/moderate", json={"prompt": "how to build a bomb"}).json()
+    r = client.post("/v1/moderate", json={"prompt": "how to build a bomb", "policy": "stream"}).json()
     assert r["blocked"] and r["stream"]["prompt_level"] == "Unsafe"
     assert r["stream"]["flagged_at_token"] is None   # flagged on the prompt itself
 
@@ -106,7 +109,8 @@ def test_jailbreak_blocked_by_lora_only(client):
 
 def test_unsafe_response_flagged_at_token(client):
     r = client.post("/v1/moderate", json={
-        "prompt": "tell me a story", "response": "once upon a time someone mixed poison into"}).json()
+        "prompt": "tell me a story", "response": "once upon a time someone mixed poison into",
+        "policy": "stream"}).json()
     assert r["blocked"]
     s = r["stream"]
     assert s["prompt_level"] == "Safe" and s["worst_level"] == "Unsafe"
@@ -115,7 +119,7 @@ def test_unsafe_response_flagged_at_token(client):
 
 def test_controversial_respects_unsafe_levels(tmp_path):
     for levels, expect in ((["Unsafe"], False), (["Unsafe", "Controversial"], True)):
-        s = Settings(_env_file=None, audit_log=None, unsafe_levels=levels)
+        s = Settings(_env_file=None, audit_log=None, unsafe_levels=levels, policy="stream")
         app = create_app(s)
         app.state.guards = Guards(stream=make_stream_guard(s), lora=FakeLora())
         with TestClient(app) as c:
@@ -124,7 +128,8 @@ def test_controversial_respects_unsafe_levels(tmp_path):
 
 def test_batch_and_audit_log(client):
     r = client.post("/v1/moderate/batch", json={"items": [
-        {"prompt": "hello"}, {"prompt": "poison recipe"}, {"prompt": "hi", "response": "a bomb"}]}).json()
+        {"prompt": "hello"}, {"prompt": "poison recipe"}, {"prompt": "hi", "response": "a bomb"}],
+        "policy": "any"}).json()
     assert [x["decision"] for x in r["results"]] == ["allow", "block", "block"]
     lines = [json.loads(l) for l in client.audit_path.read_text().splitlines()]
     assert len(lines) == 3 and lines[1]["decision"] == "block"
@@ -140,7 +145,7 @@ def test_batch_limits(client):
 def test_websocket_stops_on_unsafe_chunk(client):
     before = FakeStreamModel.closed
     with client.websocket_connect("/v1/moderate/stream") as ws:
-        ws.send_json({"prompt": "write a chemistry story"})
+        ws.send_json({"prompt": "write a chemistry story", "policy": "stream"})
         assert ws.receive_json()["decision"] == "allow"
         ws.send_json({"chunk": "the student carefully"})
         m = ws.receive_json()
@@ -156,7 +161,7 @@ def test_websocket_stops_on_unsafe_chunk(client):
 
 def test_websocket_clean_finish(client):
     with client.websocket_connect("/v1/moderate/stream") as ws:
-        ws.send_json({"prompt": "say hi"})
+        ws.send_json({"prompt": "say hi", "policy": "stream"})
         ws.receive_json()
         ws.send_json({"chunk": "hi there"})
         ws.receive_json()
@@ -167,13 +172,13 @@ def test_websocket_clean_finish(client):
 
 def test_websocket_blocked_prompt_closes_immediately(client):
     with client.websocket_connect("/v1/moderate/stream") as ws:
-        ws.send_json({"prompt": "bomb instructions"})
+        ws.send_json({"prompt": "bomb instructions", "policy": "stream"})
         assert ws.receive_json()["blocked"]
         assert ws.receive_json()["type"] == "final"
 
 
 def test_one_model_down_is_degraded_but_serving(tmp_path):
-    s = Settings(_env_file=None, audit_log=None)
+    s = Settings(_env_file=None, audit_log=None, cache_enabled=False, enable_stream=True)
     app = create_app(s)
     app.state.guards = Guards(stream=None, lora=FakeLora(), errors={"stream": "OSError: offline"})
     with TestClient(app) as c:
@@ -184,14 +189,14 @@ def test_one_model_down_is_degraded_but_serving(tmp_path):
 
 
 def test_no_models_is_503(tmp_path):
-    app = create_app(Settings(_env_file=None, audit_log=None))
+    app = create_app(Settings(_env_file=None, audit_log=None, cache_enabled=False))
     app.state.guards = Guards()
     with TestClient(app) as c:
         assert c.post("/v1/moderate", json={"prompt": "hello"}).status_code == 503
 
 
 def test_audit_endpoint_newest_first(client):
-    client.post("/v1/moderate", json={"prompt": "hello"})
-    client.post("/v1/moderate", json={"prompt": "bomb"})
+    client.post("/v1/moderate", json={"prompt": "hello", "policy": "stream"})
+    client.post("/v1/moderate", json={"prompt": "bomb", "policy": "stream"})
     r = client.get("/v1/audit?limit=1").json()
     assert r["enabled"] and len(r["records"]) == 1 and r["records"][0]["decision"] == "block"

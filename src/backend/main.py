@@ -1,4 +1,4 @@
-"""Governed prompt gateway API: Qwen3Guard-Stream + LoRA-tuned Qwen3Guard-Gen.
+"""Governed prompt gateway API: LoRA-tuned Qwen3Guard-Gen prompt classifier.
 
 Run from the repo root:
     uvicorn src.backend.main:app --host 0.0.0.0 --port 8000
@@ -24,8 +24,10 @@ from pydantic import ValidationError
 
 from .config import REPO_ROOT, Settings, get_settings
 from .gateway import AuditLog, audit_record, decide, new_request_id
+from .semantic_cache import BertSentenceEmbedder, SemanticResponseCache
 from .schema import (
-    BatchModerateRequest, BatchModerateResponse, Decision, HealthResponse, LoraResult,
+    BatchModerateRequest, BatchModerateResponse, CachedDecisionRequest,
+    CachedDecisionResult, Decision, HealthResponse, LoraResult,
     ModelStatus, ModerateRequest, StreamResult,
 )
 
@@ -64,6 +66,18 @@ async def lifespan(app: FastAPI):
             jobs.append(_load("lora", GuardClassifier, s, guards))
         await asyncio.gather(*jobs)
         guards.loading = False
+    if s.cache_enabled and getattr(app.state, "semantic_cache", None) is None:
+        db_path = s.local_path(s.cache_db_path)
+        if db_path is None:
+            app.state.cache_error = "GUARD_CACHE_DB_PATH must be set when caching is enabled"
+        else:
+            try:
+                app.state.semantic_cache = SemanticResponseCache(
+                    db_path, BertSentenceEmbedder(s.cache_embedding_model)
+                )
+            except Exception as exc:  # noqa: BLE001 - safety service stays available without cache
+                app.state.cache_error = f"{type(exc).__name__}: {exc}"
+                log.exception("failed to initialize semantic response cache")
     app.state.audit = AuditLog(s)
     yield
     app.state.guards = None
@@ -73,6 +87,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     app = FastAPI(title="Governed Prompt Gateway", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
+    app.state.semantic_cache = None
+    app.state.cache_error = None
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                        allow_methods=["*"], allow_headers=["*"])
 
@@ -106,6 +122,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request_app.state.audit.write(audit_record(
             rid, endpoint, policy, prompt, response, blocked, reasons, sv, lv, started))
         return to_decision(rid, policy, blocked, reasons, sv, lv, started)
+
+    async def moderate_for_cache(request_app, endpoint, prompt, threshold, policy):
+        g = guards_of(request_app)
+        started = time.perf_counter()
+        sv, lv = await asyncio.to_thread(run_one, g, prompt, "", threshold)
+        return finish(request_app, endpoint, policy, prompt, "", sv, lv, started)
+
+    def cache_metadata(decision: Decision, settings: Settings) -> dict:
+        return {
+            "safety_decision": "block" if decision.blocked else "allow",
+            "safety_policy": decision.policy,
+            "safety_request_id": decision.request_id,
+            "embedding_model": settings.cache_embedding_model,
+            "classifier_model": settings.base_model,
+            "classifier_adapter": settings.adapter_path,
+        }
+
+    def decision_cache_namespace(req, settings: Settings, policy: str) -> str:
+        threshold = req.threshold if req.threshold is not None else settings.threshold
+        identity = (f"{req.namespace}|policy={policy}|threshold={threshold:.6f}"
+                    f"|model={settings.base_model}|adapter={settings.adapter_path or ''}"
+                    f"|stream={settings.stream_model}")
+        return identity[:500]
 
     # ---------------------------------------------------------------- routes
     @app.get("/health", response_model=HealthResponse)
@@ -160,6 +199,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finish(request.app, "/v1/moderate/batch", policy, it.prompt, it.response, sv, lv, started)
             for it, sv, lv in zip(req.items, stream_vs, lora_vs)
         ])
+
+    @app.post("/v1/respond", response_model=CachedDecisionResult)
+    async def respond_from_cache(req: CachedDecisionRequest, request: Request):
+        """Reuse a prior moderation decision, or classify and cache a prompt on a miss."""
+        settings = request.app.state.settings
+        policy = req.policy or settings.policy
+        threshold = (req.similarity_threshold if req.similarity_threshold is not None
+                     else settings.cache_similarity_threshold)
+        cache = getattr(request.app.state, "semantic_cache", None)
+        namespace = decision_cache_namespace(req, settings, policy)
+        cache_message = None
+        cache_timed_out = False
+        try:
+            match = None
+            if cache is not None:
+                match = await asyncio.wait_for(
+                    asyncio.to_thread(cache.lookup, req.prompt, namespace, threshold,
+                                      decision_only=True),
+                    timeout=settings.cache_operation_timeout_seconds,
+                )
+        except asyncio.TimeoutError:
+            log.warning("semantic cache lookup exceeded %.1f seconds; running safety check without cache",
+                        settings.cache_operation_timeout_seconds)
+            match = None
+            cache_timed_out = True
+            cache_message = "The cache is still loading, so this prompt was checked without it. Try again later to cache the result."
+        except Exception as exc:  # noqa: BLE001 - a cache failure becomes a safe miss
+            log.exception("semantic cache lookup failed")
+            match = None
+        if match and match.decision:
+            started = time.perf_counter()
+            rid = new_request_id()
+            decision = Decision(**{**match.decision, "request_id": rid,
+                                   "latency_ms": round((time.perf_counter() - started) * 1000, 1)})
+            request.app.state.audit.write({
+                "request_id": rid, "endpoint": "/v1/respond", "policy": policy,
+                "decision": decision.decision, "reasons": decision.reasons,
+                "prompt_chars": len(req.prompt), "cache_hit": True,
+                "matched_prompt": match.prompt, "similarity": match.similarity,
+            })
+            return CachedDecisionResult(
+                decision=decision, cache_status="hit", cache_hit=True,
+                similarity=match.similarity, similarity_threshold=threshold,
+                cached_at=match.created_at,
+            )
+
+        decision = await moderate_for_cache(
+            request.app, "/v1/respond", req.prompt, req.threshold, policy
+        )
+        stored = False
+        if cache is not None and not cache_timed_out:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        cache.store_decision, req.prompt, decision.model_dump(), namespace,
+                        cache_metadata(decision, settings),
+                    ),
+                    timeout=settings.cache_operation_timeout_seconds,
+                )
+                stored = True
+            except asyncio.TimeoutError:
+                log.warning("semantic cache store exceeded %.1f seconds", settings.cache_operation_timeout_seconds)
+                cache_message = "Safety was checked, but the cache is still loading and could not save this result yet."
+            except Exception:  # noqa: BLE001 - moderation result remains valid if caching fails
+                log.exception("semantic decision cache store failed")
+                cache_message = "Safety was checked, but the result could not be saved to the cache."
+        elif cache is None:
+            cache_message = getattr(request.app.state, "cache_error", None) or "The semantic cache is unavailable."
+        return CachedDecisionResult(
+            decision=decision, cache_status="miss", cache_hit=False,
+            similarity_threshold=threshold, cache_stored=stored, cache_message=cache_message,
+        )
 
     @app.websocket("/v1/moderate/stream")
     async def moderate_stream(ws: WebSocket):

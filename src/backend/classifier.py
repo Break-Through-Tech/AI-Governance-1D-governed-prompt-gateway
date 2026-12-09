@@ -37,22 +37,25 @@ class GuardClassifier:
     def __init__(self, settings: Settings):
         import torch
         from peft import PeftModel
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
+        from transformers import AutoModelForCausalLM
 
         self.s = settings
         self.device = pick_device(settings.device)
         dtype = torch.float32 if self.device == "cpu" else torch.bfloat16
 
         adapter = settings.local_path(settings.adapter_path)
-        if adapter and not adapter.exists():
+        if not adapter or not (adapter / "adapter_config.json").is_file():
             log.warning(
-                "LoRA adapter not found at %s - serving the base %s. "
-                "Train one with: python src/lora_finetune.py", adapter, settings.base_model,
+                "LoRA adapter not found at %s - using the base %s model. "
+                "Train an adapter with: python src/lora_finetune.py",
+                adapter or "checkpoints/qwen3guard-lora", settings.base_model,
             )
             adapter = None
         self.adapter = str(adapter) if adapter else None
 
-        # lora_finetune.py saves the tokenizer next to the adapter; fall back to the base.
+        # lora_finetune.py saves the tokenizer alongside the adapter; otherwise
+        # use the base model tokenizer with the same classifier interface.
         try:
             self.tok = AutoTokenizer.from_pretrained(self.adapter or settings.base_model)
         except OSError:

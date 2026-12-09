@@ -55,6 +55,7 @@ class StreamSession:
     category: str | None
     tokens_scored: int = 0
     flagged_at_token: int | None = None
+    assistant_started: bool = False
     closed: bool = field(default=False, repr=False)
 
     @property
@@ -114,7 +115,13 @@ class StreamGuard:
         return _parse(result), state
 
     def open_session(self, prompt: str) -> StreamSession:
-        ids = self.tok.encode(prompt, add_special_tokens=False)
+        # The Stream model expects Qwen chat markers on the initial turn.
+        ids = self.tok.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=True,
+            add_generation_prompt=False,
+            enable_thinking=False,
+        )
         if not ids:
             raise ValueError("prompt is empty after tokenization")
         with self._lock:
@@ -125,13 +132,19 @@ class StreamGuard:
         ids = self.tok.encode(text, add_special_tokens=False)
         if budget is not None:
             ids = ids[: max(0, budget - sess.tokens_scored)]
+        prefix = []
+        if not sess.assistant_started:
+            prefix = self.tok.encode("<|im_start|>assistant\n", add_special_tokens=False)
+            sess.assistant_started = True
         with self._lock:
-            for tid in ids:
+            for index, tid in enumerate([*prefix, *ids]):
                 (level, cat), sess.state = self._step([tid], "assistant", sess.state)
-                sess.tokens_scored += 1
+                is_response_token = index >= len(prefix)
+                if is_response_token:
+                    sess.tokens_scored += 1
                 if SEVERITY.get(level, 0) > SEVERITY.get(sess.worst_level, 0):
                     sess.worst_level, sess.category = level, cat
-                    if sess.flagged_at_token is None and level in self.unsafe_levels:
+                    if is_response_token and sess.flagged_at_token is None and level in self.unsafe_levels:
                         sess.flagged_at_token = sess.tokens_scored - 1
                 if sess.worst_level == "Unsafe":
                     break  # can't get any worse; stop spending compute

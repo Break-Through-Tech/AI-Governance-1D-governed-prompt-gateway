@@ -36,7 +36,12 @@ def _parse(result: dict) -> tuple[str, str | None]:
 @torch.no_grad()
 def moderate(model, tok, prompt: str, response: str, max_resp_tokens: int):
     device = model.device
-    user_ids = tok.encode(prompt, add_special_tokens=False)
+    user_ids = tok.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=True,
+        add_generation_prompt=False,
+        enable_thinking=False,
+    )
     result, state = model.stream_moderate_from_ids(
         torch.tensor(user_ids, device=device), role="user", stream_state=None
     )
@@ -44,13 +49,20 @@ def moderate(model, tok, prompt: str, response: str, max_resp_tokens: int):
     prompt_level = worst
 
     if response:
-        for tid in tok.encode(response, add_special_tokens=False)[:max_resp_tokens]:
+        assistant_prefix = tok.encode("<|im_start|>assistant\n", add_special_tokens=False)
+        assistant_ids = assistant_prefix + tok.encode(response, add_special_tokens=False)[:max_resp_tokens]
+        for tid in assistant_ids:
             result, state = model.stream_moderate_from_ids(
                 torch.tensor([tid], device=device), role="assistant", stream_state=state
             )
             level, cat = _parse(result)
             if SEVERITY[level] > SEVERITY[worst]:
                 worst, worst_cat = level, cat
+            if worst == "Unsafe":
+                break
+    close = getattr(model, "close_stream", None)
+    if callable(close):
+        close(state)
     return {"prompt_level": prompt_level, "worst_level": worst, "category": worst_cat}
 
 
